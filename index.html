@@ -386,6 +386,9 @@
   .cust-pop a{ color:#3d7a12; font-weight:700; }
   #custEditModal .modal-box{ max-height:88vh; overflow:auto; }
   #custEditModal label{ margin-top:10px; }
+  /* County homeowner record on a door card */
+  .home-info{ margin-top:10px; padding:9px 11px; background:rgba(140,198,63,.12); border-left:3px solid var(--brass); font-size:12.5px; line-height:1.5; }
+  .home-info .hi-k{ font-family:var(--font-mono); font-size:10.5px; letter-spacing:.05em; text-transform:uppercase; opacity:.7; }
   /* ---------- Modal (new pin) ---------- */
   .modal-overlay{
     position:fixed; inset:0; background:rgba(19,20,22,.6); z-index:800; display:none;
@@ -833,11 +836,11 @@
   async function loadPins(){
     try{
       const [doors, visits] = await Promise.all([
-        fetchAll("doors", "id,lat,lng,address,created_by", "created_at"),
+        fetchAll("doors", "id,lat,lng,address,created_by,home_id", "created_at"),
         fetchAll("visits", "id,door_id,member_id,member_name,status,notes,visited_at", "visited_at")
       ]);
       const next = {};
-      doors.forEach(d => { next[d.id] = { lat:d.lat, lng:d.lng, address:d.address, created_by:d.created_by, logs:[] }; });
+      doors.forEach(d => { next[d.id] = { lat:d.lat, lng:d.lng, address:d.address, created_by:d.created_by, home_id:d.home_id || null, logs:[] }; });
       visits.forEach(v => {
         const pin = next[v.door_id];
         if(!pin) return;
@@ -1392,6 +1395,7 @@
     if(!pin) return;
     const panel = $("sidePanel");
     panel.classList.add("open");
+    setTimeout(() => fillHomeInfo(id), 0);
 
     const withIndex = pin.logs.map((log, i) => ({ ...log, origIndex: i }));
     const reversedLogs = withIndex.slice().reverse();
@@ -1441,6 +1445,7 @@
             <button class="le-cancel-btn" id="addressCancelBtn">Cancel</button>
           </div>` : ""}
         <div class="coords">${pin.lat.toFixed(5)}, ${pin.lng.toFixed(5)} · ${pin.logs.length} log entr${pin.logs.length===1?'y':'ies'}</div>
+        <div class="home-info" id="homeInfo" style="display:none"></div>
       </div>
       <div class="panel-body">
         ${logsHtml}
@@ -1845,6 +1850,31 @@
   document.addEventListener("click", ev => { if(ev.target.closest && ev.target.closest("#areasBtn")){ ev.stopPropagation(); setShowAreas(!showAreas); } }, true);
   let nbFilter = { q:"", status:"", knocker:"" };
 
+
+  // ---------- Door card: county homeowner record linked to this door (doors.home_id) ----------
+  const homeCache = {};
+  async function fillHomeInfo(pinId){
+    const pin = pins[pinId], el = $("homeInfo");
+    if(!el || activePinId !== pinId) return;
+    if(!pin || !pin.home_id){ el.style.display = "none"; return; }
+    let h = homeCache[pin.home_id];
+    if(!h){
+      const { data, error } = await supabaseClient.from("homes").select("id,owner,built,roof_sq,hail,storm_dates").eq("id", pin.home_id).maybeSingle();
+      if(error || !data){ el.style.display = "none"; return; }
+      h = homeCache[pin.home_id] = data;
+    }
+    const el2 = $("homeInfo"); if(!el2 || activePinId !== pinId) return;
+    const bits = [];
+    if(h.owner) bits.push('<div><span class="hi-k">Owner on record</span><br><b>' + escapeHtml(h.owner) + '</b></div>');
+    const facts = [];
+    if(h.built) facts.push("Built " + escapeHtml(String(h.built)));
+    if(h.roof_sq) facts.push("~" + escapeHtml(String(h.roof_sq)) + " roof squares");
+    if(h.hail) facts.push(Number(h.hail).toFixed(2) + '" hail' + (h.storm_dates ? " (" + escapeHtml(String(h.storm_dates)) + ")" : ""));
+    if(facts.length) bits.push('<div style="margin-top:4px">' + facts.join(" · ") + '</div>');
+    if(!bits.length){ el2.style.display = "none"; return; }
+    el2.innerHTML = bits.join("");
+    el2.style.display = "";
+  }
 
   // ---------- Hail map overlay: 1 km cells of hail size per storm day (our storm data) ----------
   let swathCells = {}, swathLayer = null, swathTip = null, showSwath = true;
