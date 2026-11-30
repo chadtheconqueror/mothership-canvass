@@ -676,6 +676,7 @@
     <h2>Log this house</h2>
     <label for="pinAddress">Address / description</label>
     <input type="text" id="pinAddress" placeholder="123 Clairemont Dr">
+    <div class="home-info" id="newHomeInfo" style="display:none"></div>
     <div id="newPinStatusGrid" class="status-grid"></div>
     <label for="pinNotes" style="margin-top:14px;">Notes (optional)</label>
     <textarea id="pinNotes" placeholder="What happened at the door?"></textarea>
@@ -1138,6 +1139,7 @@
       pendingLatLng = e.latlng;
       openNewPinModal();
       lookupAddressForModal(e.latlng);
+      lookupHomeForModal(e.latlng);
     });
 
     Object.keys(pins).forEach(id => addMarkerForPin(id));
@@ -1316,6 +1318,8 @@
     $("pinAddress").placeholder = "123 Clairemont Dr";
     $("pinAddress").disabled = false;
     $("pinNotes").value = "";
+    pendingHome = null; homeCandidates = [];
+    $("newHomeInfo").style.display = "none"; $("newHomeInfo").innerHTML = "";
     selectedNewStatus = "talked";
     renderStatusGrid($("newPinStatusGrid"), selectedNewStatus, pickNewStatus);
     $("newPinModal").classList.add("open");
@@ -1338,6 +1342,7 @@
       field.disabled = false;
       field.placeholder = "123 Clairemont Dr";
       if(addr && !field.value){ field.value = addr; }
+      refineHomeMatch(latlng);
     }).catch(() => {
       field.disabled = false;
       field.placeholder = "123 Clairemont Dr";
@@ -1347,6 +1352,7 @@
     if(pendingLookupPromise === promise) pendingLookupPromise = null;
   }
 
+  $("pinAddress").addEventListener("change", () => { if(pendingLatLng) refineHomeMatch(pendingLatLng); });
   $("cancelPinBtn").addEventListener("click", () => {
     $("newPinModal").classList.remove("open");
     pendingLatLng = null;
@@ -1371,11 +1377,12 @@
     pendingLatLng = null;
     $("savePinBtn").disabled = true;
     try{
-      const d = await supabaseClient.from("doors").insert({ id, lat: latlng.lat, lng: latlng.lng, address });
+      const homeId = pendingHome && pendingHome.id ? pendingHome.id : null;
+      const d = await supabaseClient.from("doors").insert({ id, lat: latlng.lat, lng: latlng.lng, address, home_id: homeId });
       if(d.error) throw d.error;
       const v = await supabaseClient.from("visits").insert({ door_id: id, status: selectedNewStatus, notes }).select("id,visited_at").single();
       if(v.error) throw v.error;
-      pins[id] = { lat: latlng.lat, lng: latlng.lng, address, created_by: me && me.id,
+      pins[id] = { lat: latlng.lat, lng: latlng.lng, address, created_by: me && me.id, home_id: homeId,
         logs: [{ id: v.data.id, member_id: me && me.id, member: currentUser, status: selectedNewStatus, notes, timestamp: new Date(v.data.visited_at).getTime() }] };
       addMarkerForPin(id);
       showToast("Visit logged.", "success", 2500);
@@ -1850,6 +1857,60 @@
   document.addEventListener("click", ev => { if(ev.target.closest && ev.target.closest("#areasBtn")){ ev.stopPropagation(); setShowAreas(!showAreas); } }, true);
   let nbFilter = { q:"", status:"", knocker:"" };
 
+
+  // ---------- New-visit card: show the household on record BEFORE knocking ----------
+  // Tapping a house looks up the county homeowner record (and any Mothership customer) at that spot.
+  let pendingHome = null, homeCandidates = [];
+  function metersBetween(a, b, c, d){ const x = (d - b) * 91000, y = (c - a) * 111000; return Math.sqrt(x * x + y * y); }
+  function houseNum(s){ const m = String(s || "").trim().match(/^(\d+)/); return m ? m[1] : ""; }
+  async function lookupHomeForModal(latlng){
+    const box = $("newHomeInfo");
+    box.style.display = ""; box.innerHTML = '<span class="hi-k">Checking our records…</span>';
+    let rows = [];
+    try{
+      const r = await supabaseClient.from("homes").select("id,address,owner,built,roof_sq,hail,storm_dates,lat,lng")
+        .gte("lat", latlng.lat - 0.0012).lte("lat", latlng.lat + 0.0012)
+        .gte("lng", latlng.lng - 0.0015).lte("lng", latlng.lng + 0.0015).limit(200);
+      if(!r.error) rows = r.data || [];
+    }catch(e){}
+    if(!pendingLatLng || pendingLatLng.lat !== latlng.lat || pendingLatLng.lng !== latlng.lng) return;
+    homeCandidates = rows.map(h => ({ ...h, dist: metersBetween(latlng.lat, latlng.lng, h.lat, h.lng) })).sort((a, b) => a.dist - b.dist);
+    refineHomeMatch(latlng);
+  }
+  // Best match: same house number as the address field within ~130 m, else the nearest home within ~35 m.
+  function refineHomeMatch(latlng){
+    if(!pendingLatLng || pendingLatLng.lat !== latlng.lat || pendingLatLng.lng !== latlng.lng) return;
+    const num = houseNum($("pinAddress").value);
+    let h = num ? homeCandidates.find(c => houseNum(c.address) === num && c.dist < 130) : null;
+    if(!h && homeCandidates[0] && homeCandidates[0].dist < 35) h = homeCandidates[0];
+    pendingHome = h || null;
+    const field = $("pinAddress");
+    if(h && !field.value && !field.disabled) field.value = h.address;
+    renderNewHomeInfo(latlng);
+  }
+  function renderNewHomeInfo(latlng){
+    const box = $("newHomeInfo"), h = pendingHome, bits = [];
+    if(h){
+      if(h.owner) bits.push('<div><span class="hi-k">Owner on record</span><br><b>' + escapeHtml(h.owner) + '</b>' + (h.address ? ' <span style="opacity:.7">· ' + escapeHtml(h.address) + '</span>' : '') + '</div>');
+      const f = [];
+      if(h.built) f.push("Built " + escapeHtml(String(h.built)));
+      if(h.roof_sq) f.push("~" + escapeHtml(String(h.roof_sq)) + " roof squares");
+      if(h.hail) f.push(Number(h.hail).toFixed(2) + '" hail' + (h.storm_dates ? " (" + escapeHtml(String(h.storm_dates)) + ")" : ""));
+      if(f.length) bits.push('<div style="margin-top:4px">' + f.join(" · ") + '</div>');
+    }
+    // Already a Mothership customer or on the calendar?
+    const num = houseNum($("pinAddress").value) || (h ? houseNum(h.address) : "");
+    const cust = (customers || []).filter(c => c.lat != null && metersBetween(latlng.lat, latlng.lng, c.lat, c.lng) < (num && houseNum(c.street) === num ? 150 : 30))
+      .sort((a, b) => metersBetween(latlng.lat, latlng.lng, a.lat, a.lng) - metersBetween(latlng.lat, latlng.lng, b.lat, b.lng))[0];
+    if(cust){
+      const cal = cust.kind === "calendar";
+      bits.push('<div style="margin-top:6px"><span class="hi-k">' + (cal ? "On our calendar" : "Mothership customer") + '</span><br><b>' + escapeHtml(cust.name || "") + '</b>' +
+        (cal ? (cust.lead_outcome ? ' · ' + escapeHtml(cust.lead_outcome) : '') : (cust.stage ? ' · ' + escapeHtml(cust.stage) : '')) +
+        (cust.assigned_to ? '<br><span style="opacity:.75">' + escapeHtml(cust.assigned_to) + '</span>' : '') + '</div>');
+    }
+    if(!bits.length){ box.innerHTML = '<span class="hi-k">No homeowner record for this spot</span>'; box.style.display = ""; return; }
+    box.innerHTML = bits.join(""); box.style.display = "";
+  }
 
   // ---------- Door card: county homeowner record linked to this door (doors.home_id) ----------
   const homeCache = {};
