@@ -252,6 +252,7 @@
   #mapSearchResults .sr-main{ font-weight:600; font-size:14px; }
   #mapSearchResults .sr-sub{ font-size:12px; opacity:.75; margin-top:2px; }
   #mapSearchResults .sr-empty{ padding:12px; font-size:13px; opacity:.75; }
+  #mapSearchInput::-webkit-search-cancel-button{ -webkit-appearance:none; display:none; }
   .search-hit-pop .sr-log{ margin-top:8px; width:100%; padding:8px; cursor:pointer; }
 
   /* ---------- Side panel (pin detail) ---------- */
@@ -1764,12 +1765,18 @@
     const custHits = customers.filter(c => matchesAll(words, [c.name, c.street, c.city].join(" "))).slice(0, 8).map(c => ({ kind:"cust", c }));
     // Hail-list homes (searched in the database): every word must appear in the address or the owner name
     let homeHits = [], homeErr = false;
-    try{
-      const clauses = words.slice(0, 5).map(w => { const v = w.replace(/[,()%*\\"]/g, ""); return "or(address.ilike.*" + v + "*,owner.ilike.*" + v + "*)"; });
-      const r = await supabaseClient.from("homes").select("id,address,owner,hail,storm_dates,lat,lng").or("and(" + clauses.join(",") + ")").limit(12);
-      if(r.error) throw r.error;
-      homeHits = (r.data || []).map(h => ({ kind:"home", h }));
-    }catch(e){ homeErr = true; }
+    const homesP = (async () => {
+      try{
+        const clauses = words.slice(0, 5).map(w => { const v = w.replace(/[,()%*\\"]/g, ""); return "or(address.ilike.*" + v + "*,owner.ilike.*" + v + "*)"; });
+        const r = await supabaseClient.from("homes").select("id,address,owner,hail,storm_dates,lat,lng").or("and(" + clauses.join(",") + ")").limit(12);
+        if(r.error) throw r.error;
+        homeHits = (r.data || []).map(h => ({ kind:"home", h }));
+      }catch(e){ homeErr = true; }
+    })();
+    // Any address in the area, from the map's address service (nearest to the map view first)
+    let addrHits = [];
+    const addrP = searchAddresses(q).then(list => { addrHits = list; }).catch(() => {});
+    await Promise.all([homesP, addrP]);
     if(seq !== searchSeq) return; // a newer search started
     searchList = [];
     let html = "";
@@ -1778,6 +1785,9 @@
       html += '<div class="sr-group">' + title + '</div>';
       items.forEach(it => { searchList.push(it); html += render(it, searchList.length - 1); });
     };
+    const renderAddr = (it, i) => '<button type="button" class="sr-item" data-i="' + i + '"><div class="sr-main">' + escapeHtml(it.a.line1) + '</div><div class="sr-sub">' + escapeHtml(it.a.line2) + '</div></button>';
+    const numberFirst = /^\s*\d/.test(q);
+    if(numberFirst) add("Addresses", addrHits, renderAddr);
     add("Knocked houses", doorHits, (it, i) => {
       const p = pins[it.id], last = (p.logs || [])[p.logs.length - 1];
       const owner = (p.logs || []).map(l => l.homeowner).filter(Boolean).pop();
@@ -1794,10 +1804,32 @@
       return '<button type="button" class="sr-item" data-i="' + i + '"' + (on ? '' : ' disabled') + '><div class="sr-main">' + escapeHtml(h.address || "") + '</div><div class="sr-sub">' +
         escapeHtml([h.owner, h.hail != null ? Number(h.hail).toFixed(2) + "\" hail" : ""].filter(Boolean).join(" · ")) + (on ? '' : ' · not on the map yet') + '</div></button>';
     });
+    if(!numberFirst) add("Addresses", addrHits, renderAddr);
     if(!html) html = '<div class="sr-empty">' + (homeErr ? "Couldn't search the hail list right now. Nothing matched in knocked houses or customers." : "No matches. Try just the house number and street, or a last name.") + '</div>';
     else if(homeErr) html += '<div class="sr-empty">Couldn\'t search the hail list right now.</div>';
     box.innerHTML = html;
     box.style.display = "block";
+  }
+  async function searchAddresses(q){
+    if(!hasTomTom || !/[a-z]/i.test(q)) return [];
+    const c = map ? map.getCenter() : L.latLng(DEFAULT_CENTER[0], DEFAULT_CENTER[1]);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try{
+      const url = "https://api.tomtom.com/search/2/search/" + encodeURIComponent(q.trim()) + ".json?key=" + TOMTOM_API_KEY +
+        "&idxSet=PAD,Addr,Str&countrySet=US&limit=6&typeahead=true&lat=" + c.lat.toFixed(5) + "&lon=" + c.lng.toFixed(5) + "&radius=80000";
+      const res = await fetch(url, { signal: controller.signal });
+      if(!res.ok) return [];
+      const data = await res.json();
+      const seen = new Set();
+      return (data.results || []).filter(r => r.position && r.address).map(r => {
+        const a = r.address;
+        const line1 = a.streetNumber && a.streetName ? a.streetNumber + " " + a.streetName : (a.streetName || (a.freeformAddress || "").split(",")[0]);
+        const line2 = [a.municipality || a.municipalitySubdivision, [a.countrySubdivision, a.postalCode].filter(Boolean).join(" ")].filter(Boolean).join(", ");
+        return { kind:"addr", a:{ line1, line2, lat:r.position.lat, lng:r.position.lon } };
+      }).filter(x => { const k = (x.a.line1 + "|" + x.a.line2).toLowerCase(); if(!x.a.line1 || seen.has(k)) return false; seen.add(k); return true; });
+    }catch(e){ return []; }
+    finally{ clearTimeout(timer); }
   }
   function goToSearchHit(it){
     closeSearchResults();
@@ -1812,6 +1844,9 @@
       if(!showCust) setShowCust(true);
       map.setView([c.lat, c.lng], Math.max(map.getZoom(), 19));
       if(custLayer) custLayer.eachLayer(m => { const ll = m.getLatLng(); if(ll.lat === c.lat && ll.lng === c.lng) m.openPopup(); });
+    }else if(it.kind === "addr"){
+      goToSearchHit({ kind:"home", h:{ address: it.a.line1, owner: it.a.line2, hail: null, lat: it.a.lat, lng: it.a.lng } });
+      return;
     }else if(it.kind === "home"){
       const h = it.h, ll = L.latLng(h.lat, h.lng);
       map.setView(ll, Math.max(map.getZoom(), 19));
