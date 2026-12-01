@@ -237,6 +237,23 @@
   }
   #hint.show{ opacity:.95; }
 
+  /* ---------- Map search (addresses and names) ---------- */
+  #mapSearch{ position:absolute; top:10px; left:58px; right:64px; max-width:440px; margin:0 auto; z-index:1003; }
+  #mapSearchInput{ width:100%; box-sizing:border-box; height:42px; padding:0 38px 0 14px; font-size:16px;
+    background:var(--paper); color:var(--ink); border:1px solid var(--line); border-radius:21px; box-shadow:0 4px 14px rgba(0,0,0,.25); }
+  #mapSearchClear{ position:absolute; right:6px; top:6px; width:30px; height:30px; border:0; background:transparent; font-size:18px; color:#8a8371; cursor:pointer; display:none; }
+  #mapSearchResults{ display:none; margin-top:6px; background:var(--paper); border:1px solid var(--line); box-shadow:0 6px 18px rgba(0,0,0,.25);
+    max-height:min(60vh, 420px); overflow-y:auto; border-radius:6px; }
+  #mapSearchResults .sr-group{ font-family:var(--font-mono); font-size:10.5px; letter-spacing:.08em; text-transform:uppercase; color:var(--olive); padding:8px 12px 4px; }
+  #mapSearchResults .sr-item{ display:block; width:100%; text-align:left; background:transparent; border:0; border-top:1px solid var(--line);
+    padding:9px 12px; cursor:pointer; color:var(--ink); font:inherit; }
+  #mapSearchResults .sr-item:hover, #mapSearchResults .sr-item:focus{ background:var(--paper-dim); outline:none; }
+  #mapSearchResults .sr-item[disabled]{ cursor:default; opacity:.6; }
+  #mapSearchResults .sr-main{ font-weight:600; font-size:14px; }
+  #mapSearchResults .sr-sub{ font-size:12px; opacity:.75; margin-top:2px; }
+  #mapSearchResults .sr-empty{ padding:12px; font-size:13px; opacity:.75; }
+  .search-hit-pop .sr-log{ margin-top:8px; width:100%; padding:8px; cursor:pointer; }
+
   /* ---------- Side panel (pin detail) ---------- */
   #sidePanel{
     width:360px; max-width:88vw; background:var(--paper); border-left:1px solid var(--line);
@@ -597,6 +614,11 @@
     <div id="mapView">
       <div id="map"></div>
       <div id="hint">Tap a house on the map to log it</div>
+      <div id="mapSearch" role="search">
+        <input type="search" id="mapSearchInput" placeholder="Search an address or name" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Search an address or name">
+        <button type="button" id="mapSearchClear" aria-label="Clear search">×</button>
+        <div id="mapSearchResults"></div>
+      </div>
       <div id="mapSourceLabel"></div>
       <div id="legend">
         <div class="lg-title">Status</div>
@@ -838,14 +860,14 @@
     try{
       const [doors, visits] = await Promise.all([
         fetchAll("doors", "id,lat,lng,address,created_by,home_id", "created_at"),
-        fetchAll("visits", "id,door_id,member_id,member_name,status,notes,visited_at", "visited_at")
+        fetchAll("visits", "id,door_id,member_id,member_name,status,notes,visited_at,homeowner_name", "visited_at")
       ]);
       const next = {};
       doors.forEach(d => { next[d.id] = { lat:d.lat, lng:d.lng, address:d.address, created_by:d.created_by, home_id:d.home_id || null, logs:[] }; });
       visits.forEach(v => {
         const pin = next[v.door_id];
         if(!pin) return;
-        pin.logs.push({ id:v.id, member_id:v.member_id, member:nameFor(v.member_id, v.member_name), status:v.status, notes:v.notes || "", timestamp:new Date(v.visited_at).getTime() });
+        pin.logs.push({ id:v.id, member_id:v.member_id, member:nameFor(v.member_id, v.member_name), status:v.status, notes:v.notes || "", homeowner:v.homeowner_name || "", timestamp:new Date(v.visited_at).getTime() });
       });
       pins = next;
     }catch(e){
@@ -1723,6 +1745,114 @@
     }).join("") : `<div class="empty-state">No visits logged yet.</div>`;
   }
 
+  // ---------- Map search: knocked doors, customers and hail-list homes ----------
+  let searchTimer = null, searchSeq = 0, searchHitMarker = null, searchList = [];
+  function searchWords(q){ return q.toLowerCase().replace(/[^a-z0-9#&' -]/g, " ").split(/\s+/).filter(w => w.length > 0); }
+  function matchesAll(words, text){ const t = (text || "").toLowerCase(); return words.every(w => t.includes(w)); }
+  function closeSearchResults(){ $("mapSearchResults").style.display = "none"; }
+  function clearSearchHit(){ if(searchHitMarker && map){ map.removeLayer(searchHitMarker); } searchHitMarker = null; }
+  async function runMapSearch(q){
+    const seq = ++searchSeq, box = $("mapSearchResults");
+    const words = searchWords(q);
+    if(q.trim().length < 3 || !words.length){ box.style.display = "none"; return; }
+    // Knocked doors (already loaded)
+    const doorHits = Object.keys(pins).filter(id => {
+      const p = pins[id];
+      return matchesAll(words, [p.address, ...(p.logs || []).map(l => l.homeowner || "")].join(" "));
+    }).slice(0, 8).map(id => ({ kind:"door", id }));
+    // Customers (already loaded)
+    const custHits = customers.filter(c => matchesAll(words, [c.name, c.street, c.city].join(" "))).slice(0, 8).map(c => ({ kind:"cust", c }));
+    // Hail-list homes (searched in the database): every word must appear in the address or the owner name
+    let homeHits = [], homeErr = false;
+    try{
+      const clauses = words.slice(0, 5).map(w => { const v = w.replace(/[,()%*\\"]/g, ""); return "or(address.ilike.*" + v + "*,owner.ilike.*" + v + "*)"; });
+      const r = await supabaseClient.from("homes").select("id,address,owner,hail,storm_dates,lat,lng").or("and(" + clauses.join(",") + ")").limit(12);
+      if(r.error) throw r.error;
+      homeHits = (r.data || []).map(h => ({ kind:"home", h }));
+    }catch(e){ homeErr = true; }
+    if(seq !== searchSeq) return; // a newer search started
+    searchList = [];
+    let html = "";
+    const add = (title, items, render) => {
+      if(!items.length) return;
+      html += '<div class="sr-group">' + title + '</div>';
+      items.forEach(it => { searchList.push(it); html += render(it, searchList.length - 1); });
+    };
+    add("Knocked houses", doorHits, (it, i) => {
+      const p = pins[it.id], last = (p.logs || [])[p.logs.length - 1];
+      const owner = (p.logs || []).map(l => l.homeowner).filter(Boolean).pop();
+      return '<button type="button" class="sr-item" data-i="' + i + '"><div class="sr-main">' + escapeHtml(p.address || "Address not set") + '</div><div class="sr-sub">' +
+        escapeHtml([owner, last ? (STATUS_META[last.status] ? STATUS_META[last.status].label : last.status) + " · " + new Date(last.timestamp).toLocaleDateString() : ""].filter(Boolean).join(" · ")) + '</div></button>';
+    });
+    add("Customers", custHits, (it, i) => {
+      const c = it.c, on = c.lat != null && c.lng != null;
+      return '<button type="button" class="sr-item" data-i="' + i + '"' + (on ? '' : ' disabled') + '><div class="sr-main">' + escapeHtml(c.name || "(no name)") + '</div><div class="sr-sub">' +
+        escapeHtml([c.street, c.city].filter(Boolean).join(", ")) + (on ? '' : ' · not on the map') + '</div></button>';
+    });
+    add("Hail list homes", homeHits, (it, i) => {
+      const h = it.h, on = h.lat != null && h.lng != null;
+      return '<button type="button" class="sr-item" data-i="' + i + '"' + (on ? '' : ' disabled') + '><div class="sr-main">' + escapeHtml(h.address || "") + '</div><div class="sr-sub">' +
+        escapeHtml([h.owner, h.hail != null ? Number(h.hail).toFixed(2) + "\" hail" : ""].filter(Boolean).join(" · ")) + (on ? '' : ' · not on the map yet') + '</div></button>';
+    });
+    if(!html) html = '<div class="sr-empty">' + (homeErr ? "Couldn't search the hail list right now. Nothing matched in knocked houses or customers." : "No matches. Try just the house number and street, or a last name.") + '</div>';
+    else if(homeErr) html += '<div class="sr-empty">Couldn\'t search the hail list right now.</div>';
+    box.innerHTML = html;
+    box.style.display = "block";
+  }
+  function goToSearchHit(it){
+    closeSearchResults();
+    $("mapSearchInput").blur();
+    clearSearchHit();
+    if(it.kind === "door"){
+      const p = pins[it.id]; if(!p) return;
+      map.setView([p.lat, p.lng], Math.max(map.getZoom(), 19));
+      openSidePanel(it.id);
+    }else if(it.kind === "cust"){
+      const c = it.c;
+      if(!showCust) setShowCust(true);
+      map.setView([c.lat, c.lng], Math.max(map.getZoom(), 19));
+      if(custLayer) custLayer.eachLayer(m => { const ll = m.getLatLng(); if(ll.lat === c.lat && ll.lng === c.lng) m.openPopup(); });
+    }else if(it.kind === "home"){
+      const h = it.h, ll = L.latLng(h.lat, h.lng);
+      map.setView(ll, Math.max(map.getZoom(), 19));
+      const html = '<div class="search-hit-pop"><b>' + escapeHtml(h.address || "") + '</b>' +
+        (h.owner ? '<div>' + escapeHtml(h.owner) + '</div>' : '') +
+        (h.hail != null ? '<div class="le-meta">' + Number(h.hail).toFixed(2) + '" hail' + (h.storm_dates ? ' · ' + escapeHtml(h.storm_dates) : '') + '</div>' : '') +
+        '<button type="button" class="save-btn sr-log">Log this house</button></div>';
+      searchHitMarker = L.circleMarker(ll, { radius:11, color:"#8cc63f", weight:3, fillColor:"#8cc63f", fillOpacity:.35 }).addTo(map);
+      searchHitMarker.bindPopup(html).openPopup();
+      searchHitMarker.on("popupopen", ev => {
+        const b = ev.popup.getElement().querySelector(".sr-log");
+        if(b) b.addEventListener("click", () => {
+          clearSearchHit();
+          pendingLatLng = ll; openNewPinModal(); lookupAddressForModal(ll); lookupHomeForModal(ll);
+        });
+      });
+      searchHitMarker.fire("popupopen", { popup: searchHitMarker.getPopup() });
+      searchHitMarker.on("popupclose", () => setTimeout(clearSearchHit, 0));
+    }
+  }
+  (function wireMapSearch(){
+    const input = $("mapSearchInput"), box = $("mapSearchResults"), clr = $("mapSearchClear");
+    ["click", "dblclick", "mousedown", "touchstart", "wheel"].forEach(ev => $("mapSearch").addEventListener(ev, e => e.stopPropagation()));
+    input.addEventListener("input", () => {
+      clr.style.display = input.value ? "block" : "none";
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => runMapSearch(input.value), 300);
+    });
+    input.addEventListener("focus", () => { if(box.innerHTML && input.value.trim().length >= 3) box.style.display = "block"; });
+    input.addEventListener("keydown", e => {
+      if(e.key === "Escape"){ closeSearchResults(); input.blur(); }
+      if(e.key === "Enter"){ e.preventDefault(); clearTimeout(searchTimer); runMapSearch(input.value).then(() => { const f = box.querySelector(".sr-item:not([disabled])"); if(f) f.focus(); }); }
+    });
+    clr.addEventListener("click", () => { input.value = ""; clr.style.display = "none"; closeSearchResults(); clearSearchHit(); input.focus(); });
+    box.addEventListener("click", e => {
+      const b = e.target.closest(".sr-item"); if(!b || b.disabled) return;
+      const it = searchList[Number(b.dataset.i)]; if(it) goToSearchHit(it);
+    });
+    document.addEventListener("click", e => { if(!e.target.closest("#mapSearch")) closeSearchResults(); });
+  })();
+
   // ---------- Team view ----------
   const ROLE_LABEL = { admin:"Admin", dispatch:"Dispatch", pm:"Project manager", knocker:"Knocker" };
   const APP_URL = "https://mothership-canvass.netlify.app";
@@ -1767,6 +1897,7 @@
     renderTeam();
     showMateResult(res, res.existed ? "Login reset for " : "Login ready for ");
   });
+  let editingMemberId = null;
   function renderTeam(){
     const list = Object.values(profiles).sort((a,b) => (a.full_name || a.email).localeCompare(b.full_name || b.email));
     const admin = !!me && me.role === "admin";
@@ -1774,8 +1905,18 @@
       let html = '<div class="member-row"><span>' + escapeHtml(p.full_name || p.email) +
         '<br><span class="le-meta">' + escapeHtml(p.email) + ' · ' + (ROLE_LABEL[p.role] || p.role) +
         (p.active ? '' : ' · turned off') + (p.must_change_password ? ' · hasn’t set a password yet' : '') + '</span></span>';
+      if(admin && editingMemberId === p.id){
+        return '<div class="member-row member-edit" style="flex-direction:column;align-items:stretch;gap:8px;">' +
+          '<label class="le-meta">Full name<input type="text" id="editMateName" value="' + escapeHtml(p.full_name || '') + '" autocomplete="off"></label>' +
+          '<label class="le-meta">Email (their username)<input type="email" id="editMateEmail" value="' + escapeHtml(p.email || '') + '" autocomplete="off" autocapitalize="off"></label>' +
+          '<span style="display:flex;gap:8px;"><button type="button" class="save-btn" id="editMateSave" style="width:auto;padding:8px 16px;margin-top:0;">Save</button>' +
+          '<button type="button" id="editMateCancel">Cancel</button></span></div>';
+      }
+      if(admin && p.id === me.id){
+        html += '<span style="display:flex;gap:8px;align-items:center;flex-shrink:0;"><button data-id="' + p.id + '" class="editBtn">Edit</button></span>';
+      }
       if(admin && p.id !== me.id){
-        html += '<span style="display:flex;gap:8px;align-items:center;flex-shrink:0;"><select data-id="' + p.id + '" class="roleSel" style="width:auto;padding:6px;">' +
+        html += '<span style="display:flex;gap:8px;align-items:center;flex-shrink:0;"><button data-id="' + p.id + '" class="editBtn">Edit</button><select data-id="' + p.id + '" class="roleSel" style="width:auto;padding:6px;">' +
           Object.keys(ROLE_LABEL).map(r => '<option value="' + r + '"' + (p.role === r ? ' selected' : '') + '>' + ROLE_LABEL[r] + '</option>').join('') +
           '</select><button data-id="' + p.id + '" class="resetBtn">Reset password</button><button data-id="' + p.id + '" class="activeBtn">' + (p.active ? 'Turn off' : 'Turn on') + '</button></span>';
       }
@@ -1786,6 +1927,25 @@
       : "";
     $("addMateCard").style.display = admin ? "" : "none";
     if(!admin) return;
+    document.querySelectorAll(".editBtn").forEach(btn => btn.addEventListener("click", () => {
+      editingMemberId = btn.dataset.id; renderTeam();
+      const f = $("editMateName"); if(f){ f.focus(); f.setSelectionRange(f.value.length, f.value.length); }
+    }));
+    if($("editMateCancel")) $("editMateCancel").addEventListener("click", () => { editingMemberId = null; renderTeam(); });
+    if($("editMateSave")) $("editMateSave").addEventListener("click", async () => {
+      const id = editingMemberId, p = profiles[id];
+      const full_name = $("editMateName").value.trim(), email = $("editMateEmail").value.trim().toLowerCase();
+      if(!full_name || !email){ showToast("Enter their name and email.", "error", 3500); return; }
+      const emailChanged = email !== (p.email || "").toLowerCase();
+      const btn = $("editMateSave"); btn.disabled = true; btn.textContent = "Saving…";
+      const r = await supabaseClient.rpc("admin_update_member", { p_user_id: id, p_full_name: full_name, p_email: email });
+      if(r.error){
+        btn.disabled = false; btn.textContent = "Save";
+        showToast("Couldn't save: " + r.error.message, "error", 7000); return;
+      }
+      p.full_name = full_name; p.email = email; editingMemberId = null; renderTeam();
+      showToast(emailChanged ? "Saved. " + (id === me.id ? "You" : full_name.split(" ")[0]) + " now signs in with " + email + "." : "Saved.", "success", 5000);
+    });
     document.querySelectorAll(".resetBtn").forEach(btn => btn.addEventListener("click", async () => {
       const p = profiles[btn.dataset.id];
       $("confirmYesBtn").textContent = "Reset";
